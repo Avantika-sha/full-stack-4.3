@@ -1,0 +1,139 @@
+const express = require('express');
+const app = express();
+const port = 3000;
+const LOCK_DURATION_MS = 60 * 1000; // 1 minute lock duration
+
+// --- In-Memory Data Store ---
+// Structure: { "1": { status: "available", lockedBy: null, lockedUntil: null }, ... }
+let seats = {
+  "1": { status: "available", lockedBy: null, lockedUntil: null },
+  "2": { status: "available", lockedBy: null, lockedUntil: null },
+  "3": { status: "available", lockedBy: null, lockedUntil: null },
+  "4": { status: "available", lockedBy: null, lockedUntil: null },
+  "5": { status: "available", lockedBy: null, lockedUntil: null }
+};
+
+// Simple mechanism to simulate a unique user/session locking the seat
+const getUserId = (req) => req.headers['x-user-id'] || 'default-user';
+
+
+// --- Helper Functions ---
+
+// Checks if a seat is currently locked by checking the timestamp
+const isSeatLocked = (seat) => {
+    if (seat.status === 'locked' && seat.lockedUntil) {
+        // If the lock has expired, treat it as available and clear the lock
+        if (Date.now() > seat.lockedUntil) {
+            seat.status = 'available';
+            seat.lockedBy = null;
+            seat.lockedUntil = null;
+            return false; // Lock expired, seat is now available
+        }
+        return true; // Still locked
+    }
+    return false; // Not locked
+};
+
+
+// --- API Routes ---
+
+// 1. GET /seats - List all seats and their status
+app.get('/seats', (req, res) => {
+    // Before returning the list, check and clear any expired locks
+    Object.values(seats).forEach(seat => isSeatLocked(seat));
+
+    // Prepare a response object showing only the seat ID and status
+    const publicSeats = Object.keys(seats).reduce((acc, id) => {
+        acc[id] = { status: seats[id].status };
+        return acc;
+    }, {});
+
+    // Expected Output 1: GET http://localhost:3000/seats -> Response 200 OK
+    res.status(200).json(publicSeats);
+});
+
+// 2. POST /lock/:id - Temporarily lock a seat
+app.post('/lock/:id', (req, res) => {
+    const seatId = req.params.id;
+    const seat = seats[seatId];
+    const userId = getUserId(req); // Identify the user attempting the lock
+
+    if (!seat) {
+        return res.status(404).json({ message: 'Seat not found' });
+    }
+
+    // Check if the seat is already booked
+    if (seat.status === 'booked') {
+        return res.status(409).json({ message: 'Seat is already booked' });
+    }
+
+    // Check if the seat is currently locked
+    if (isSeatLocked(seat)) {
+        // Check if the current user already holds the lock
+        if (seat.lockedBy === userId) {
+            // Re-lock the seat (refresh the lock time)
+            seat.lockedUntil = Date.now() + LOCK_DURATION_MS;
+            return res.status(200).json({ message: `Seat ${seatId} lock refreshed. Confirm within 1 minute.` });
+        }
+        // Locked by another user
+        return res.status(409).json({ message: `Seat ${seatId} is temporarily locked by another user.` });
+    }
+
+    // Lock the available seat
+    seat.status = 'locked';
+    seat.lockedBy = userId;
+    seat.lockedUntil = Date.now() + LOCK_DURATION_MS;
+
+    // Expected Output 2: POST http://localhost:3000/lock/5 -> Response 200 OK
+    res.status(200).json({
+        message: `Seat ${seatId} locked successfully. Confirm within 1 minute.`,
+    });
+});
+
+// 3. POST /confirm/:id - Confirm the booking for a locked seat
+app.post('/confirm/:id', (req, res) => {
+    const seatId = req.params.id;
+    const seat = seats[seatId];
+    const userId = getUserId(req);
+
+    if (!seat) {
+        return res.status(404).json({ message: 'Seat not found' });
+    }
+
+    // Check if the seat is already booked
+    if (seat.status === 'booked') {
+        return res.status(409).json({ message: 'Seat is already booked' });
+    }
+
+    // Check if the seat is locked and if the current user holds the lock
+    if (seat.status === 'locked' && seat.lockedBy === userId && Date.now() < seat.lockedUntil) {
+        // Confirmation successful!
+        seat.status = 'booked';
+        seat.lockedBy = null; // Clear lock details
+        seat.lockedUntil = null;
+
+        // Expected Output 3: POST http://localhost:3000/confirm/5 -> Response 200 OK
+        return res.status(200).json({
+            message: `Seat ${seatId} booked successfully!`,
+        });
+    }
+
+    // Handle failure scenarios
+    if (seat.status !== 'locked' || Date.now() >= seat.lockedUntil) {
+        // Expected Output 4: POST http://localhost:3000/confirm/2 -> Response 400 Bad Request
+        return res.status(400).json({
+            message: 'Seat is not locked or the lock has expired and cannot be booked.',
+        });
+    }
+
+    // Locked by another user
+    return res.status(403).json({
+        message: 'Forbidden. Seat is locked by a different user.',
+    });
+});
+
+
+// Start the server
+app.listen(port, () => {
+    console.log(`Booking API running at http://localhost:${port}`);
+});
